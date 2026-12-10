@@ -124,12 +124,30 @@ test("panel reuses cards and shows native setup and empty states", async () => {
 	panel.hass = hass;
 	assert.equal(panel.shadowRoot.querySelector("ha-plus-ir-card"), card);
 	assert.match(
-		panel._add.textContent,
-		/Add Device/,
+		panel.shadowRoot.querySelector(".ha-plus-collection-create").textContent,
+		/Add device/,
 	);
 	delete hass.states["light.ir"];
 	panel.hass = hass;
 	assert.equal(panel.shadowRoot.querySelector(".empty").hidden, false);
+});
+
+test("device navigation filters the existing cards and clears a removed selection", async () => {
+  const { window, hass } = await setup();
+  hass.states["light.second"] = {
+    ...hass.states["light.ir"], entity_id: "light.second",
+    attributes: { ...hass.states["light.ir"].attributes, friendly_name: "Second light" },
+  };
+  const panel = window.document.createElement("ha-plus-ir-panel");
+  panel.hass = hass;
+  const root = panel.shadowRoot;
+  root.querySelector('button[data-device="light.second"]').click();
+  assert.equal(root.querySelector('section[data-device="light.ir"]').hidden, true);
+  assert.equal(root.querySelector("#device-navigation option[selected]").value, "light.second");
+  delete hass.states["light.second"];
+  panel.hass = hass;
+  assert.equal(root.querySelector('section[data-device="light.ir"]').hidden, false);
+  assert.equal(root.querySelector(".ha-plus-collection-item[aria-current=page]").textContent, "All devices");
 });
 
 test("unrelated HA updates preserve the current slider element", async () => {
