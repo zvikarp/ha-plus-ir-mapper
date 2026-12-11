@@ -12,6 +12,7 @@ from test_config_flow import DOMAIN, entry_data
 
 from custom_components.broadlink_ir_mapper.devices import definitions, revision
 from custom_components.broadlink_ir_mapper.editor import (
+    delete_device,
     learn_command,
     list_devices,
     save_device,
@@ -44,7 +45,7 @@ async def invoke(hass, command, data):
 
 
 def test_panel_commands_require_admin():
-    for command in (list_devices, learn_command, save_device):
+    for command in (list_devices, learn_command, save_device, delete_device):
         with pytest.raises(Unauthorized):
             command(None, connection(False), {"id": 1})
 
@@ -86,6 +87,25 @@ async def test_add_to_legacy_helper_preserves_identity_and_is_retry_safe(hass):
     conn = await invoke(hass, save_device, stale)
     assert conn.send_error.call_args.args[1] == "save_failed"
     assert len(definitions(entry)) == 2
+
+
+async def test_delete_is_revision_checked_and_keeps_other_devices(hass):
+    original = entry_data()
+    other = {**deepcopy(original), "name": "Shelf lamp", "unique_id": "other-id"}
+    entry = MockConfigEntry(domain=DOMAIN, data={"devices": [original, other]})
+    entry.add_to_hass(hass)
+    msg = {
+        "entry_id": entry.entry_id,
+        "revision": revision(entry),
+        "device_id": original["unique_id"],
+    }
+    rejected = await invoke(hass, delete_device, {**msg, "revision": "stale"})
+    assert rejected.send_error.call_args.args[1] == "stale_helper"
+    assert definitions(entry) == [original, other]
+    saved = await invoke(hass, delete_device, msg)
+    saved.send_error.assert_not_called()
+    assert definitions(entry) == [other]
+    assert saved.send_result.call_args.args[1]["helper"]["devices"] == [other]
 
 
 async def test_grouped_helper_creates_all_entities(hass):

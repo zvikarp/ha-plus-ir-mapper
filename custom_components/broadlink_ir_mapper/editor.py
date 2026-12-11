@@ -7,6 +7,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.components import websocket_api
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry
 
 from . import DOMAIN
 from .devices import definitions, revision, validate_definition
@@ -185,6 +186,49 @@ async def save_device(hass, connection, msg):
         _send_saved_helper(connection, msg, entry)
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/delete_device",
+        vol.Required("entry_id"): str,
+        vol.Required("revision"): str,
+        vol.Required("device_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def delete_device(hass, connection, msg):
+    lock = hass.data.setdefault(f"{DOMAIN}_save_lock", asyncio.Lock())
+    async with lock:
+        entry = hass.config_entries.async_get_entry(msg["entry_id"])
+        if (
+            entry is None
+            or entry.domain != DOMAIN
+            or revision(entry) != msg["revision"]
+        ):
+            connection.send_error(
+                msg["id"],
+                "stale_helper",
+                "This helper changed. Reopen the editor and retry",
+            )
+            return
+        items = definitions(entry)
+        remaining = [item for item in items if item["unique_id"] != msg["device_id"]]
+        if len(remaining) == len(items):
+            connection.send_error(
+                msg["id"], "unknown_device", "This device no longer exists"
+            )
+            return
+        hass.config_entries.async_update_entry(entry, options={"devices": remaining})
+        registry = entity_registry.async_get(hass)
+        entity_id = registry.async_get_entity_id("light", DOMAIN, msg["device_id"])
+        if (
+            entity_id is not None
+            and registry.async_get(entity_id).config_entry_id == entry.entry_id
+        ):
+            registry.async_remove(entity_id)
+        _send_saved_helper(connection, msg, entry)
+
+
 def async_register_editor(hass):
-    for command in (list_devices, learn_command, save_device):
+    for command in (list_devices, learn_command, save_device, delete_device):
         websocket_api.async_register_command(hass, command)

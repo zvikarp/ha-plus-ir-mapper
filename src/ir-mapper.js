@@ -3,10 +3,9 @@ import messages from "./translations/en.json";
 import { localize, haContext } from "@ha-plus/ui";
 const t = (key, values) => localize(haContext(), messages, key, values);
 
-import { appFooter, controlStyles, el as node, colorSwatch, button, icon, notice, panelHeader, iconButton, overflowMenu, integrationUrl, navigate, showMoreInfo, showToast, applyPreferences, formatNumber, loadNativeSlider, loadNativeComponents, collectionLayoutStyles, collectionCreateButton, nativeSlider } from "@ha-plus/ui";
+import { appFooter, controlStyles, el as node, colorSwatch, button, icon, notice, panelHeader, iconButton, overflowMenu, showToast, applyPreferences, formatNumber, loadNativeSlider, loadNativeComponents, collectionLayoutStyles, collectionCreateButton, confirmDialog, nativeSlider } from "@ha-plus/ui";
 
 /* HA+ IR: one theme-aware control surface shared by the panel and dashboard. */
-const manageUrl = "/config/integrations/integration/broadlink_ir_mapper";
 const addUrl = "/ha-plus-ir?setup=1";
 const devices = (hass) =>
 	Object.values(hass?.states || {}).filter((s) => s.attributes?.ir_mapper);
@@ -16,6 +15,58 @@ const remoteUsable = (hass, state) => {
         && !["unavailable", "unknown"].includes(state.state)
         && remote && !["off", "unavailable", "unknown"].includes(remote.state));
 };
+
+const panelStyles = `
+  .surface.flat { border: 0; box-shadow: none; background: transparent; padding: 0; }
+  .flat > section { border-block-start: 1px solid var(--divider-color, #e0e0e0); padding-block: 16px; }
+  .ir-editor-dialog { width: min(760px, calc(100% - 32px)); box-sizing: border-box; }
+`;
+
+async function editorDevice(hass, deviceId) {
+  const helpers = await hass.callWS({ type: "broadlink_ir_mapper/devices" });
+  const entry = helpers.find(item => item.devices.some(device => device.unique_id === deviceId));
+  const device = entry?.devices.find(item => item.unique_id === deviceId);
+  if (deviceId && !device) throw new Error("This light is managed in YAML. Edit its YAML configuration in Home Assistant.");
+  return { helpers, entry, device };
+}
+
+async function openDeviceEditor(host, deviceId) {
+  if (!host._hass?.user?.is_admin || host._editor || host._openingEditor) return;
+  host._openingEditor = true;
+  const previousFocus = host.shadowRoot.activeElement;
+  let dialog;
+  try {
+    await loadNativeComponents(host);
+    const { helpers, entry, device } = await editorDevice(host._hass, deviceId);
+    dialog = node("dialog", undefined, "ir-editor-dialog");
+    dialog.setAttribute("aria-label", device ? `Edit ${device.name}` : "Add an IR device");
+    const editor = document.createElement("ha-plus-ir-device-editor");
+    host._editor = editor;
+    const close = () => {
+      if (host._editor !== editor) return;
+      host._editor = undefined;
+      dialog.remove();
+      host.hass = host._hass;
+      previousFocus?.focus();
+    };
+    dialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      if (!editor._busy) close();
+    });
+    dialog.append(editor);
+    host.shadowRoot.append(dialog);
+    const ready = editor.configure(host._hass, helpers, device ? { entry, device } : undefined, close);
+    if (dialog.showModal) dialog.showModal();
+    else dialog.setAttribute("open", "");
+    await ready;
+  } catch (error) {
+    dialog?.remove();
+    host._editor = undefined;
+    host.shadowRoot.prepend(notice(error.message || "Could not open device setup", "error"));
+  } finally {
+    host._openingEditor = false;
+  }
+}
 
 class IRCard extends HTMLElement {
   _t(key, values) { return localize(this._hass, messages, key, values); }
@@ -33,6 +84,7 @@ class IRCard extends HTMLElement {
 	set hass(value) {
 		this._hass = value;
         applyPreferences(this, value);
+        if (this._editor) { this._editor._hass = value; return; }
         if (value.connection && !this._nativeLoading && !this._nativeReady) {
           this._nativeLoading = true;
           loadNativeSlider(this).then(() => { this._nativeReady = true; this._uiError = undefined; this.render(); })
@@ -106,8 +158,8 @@ class IRCard extends HTMLElement {
         }
 		this._entityId = entityId;
 		const state = this._hass.states[entityId];
-		this.shadowRoot.replaceChildren(node("style", controlStyles));
-		const surface = node("ha-card", undefined, "surface");
+		this.shadowRoot.replaceChildren(node("style", controlStyles + panelStyles));
+		const surface = node("div", undefined, "surface flat");
 		this.shadowRoot.append(surface);
 		if (!state || !state.attributes.ir_mapper) {
 			const empty = node("div", undefined, "empty");
@@ -170,9 +222,14 @@ class IRCard extends HTMLElement {
 		svg.append(path);
 		power.append(svg);
         }
-        const actions = [{ label: this._t("entity_details"), run: () => showMoreInfo(this, entityId) }];
-        if (this._hass.user?.is_admin) actions.push({ label: this._t("integration_settings"), run: () => navigate(this, integrationUrl("broadlink_ir_mapper")) });
-        top.append(heading, power, overflowMenu(actions));
+        top.append(heading, power);
+        if (this._hass.user?.is_admin && attr.ir_device_id) {
+          const edit = iconButton("Edit device settings", "mdi:pencil", () => openDeviceEditor(this, attr.ir_device_id));
+          top.append(edit, overflowMenu([
+            { label: "Factory Reset", run: () => this._changeDevice("reset", attr.ir_device_id) },
+            { label: "Delete", run: () => this._changeDevice("delete", attr.ir_device_id) },
+          ]));
+        }
 		surface.append(top);
 		if (attr.ir_dimmable) {
 			const section = node("section", undefined, "controls"),
@@ -280,13 +337,40 @@ class IRCard extends HTMLElement {
 			sync.disabled ||= unavailable;
 			footer.append(sync);
 		}
-		if (this._hass.user?.is_admin) {
-			const link = node("a", this._t("device_settings"));
-			link.href = attr.ir_device_id ? `/ha-plus-ir?device=${encodeURIComponent(attr.ir_device_id)}` : manageUrl;
-			footer.append(link);
-		}
+
 		surface.append(footer);
 	}
+  async _changeDevice(action, deviceId) {
+    if (!this._hass?.user?.is_admin || this._changingDevice) return;
+    this._changingDevice = true;
+    try {
+      const { entry, device } = await editorDevice(this._hass, deviceId);
+      const deleting = action === "delete";
+      const confirmed = await confirmDialog(this, {
+        title: deleting ? `Delete ${device.name}?` : `Reset ${device.name}?`,
+        message: deleting
+          ? "Remove this light and its mappings from HA+ IR Mapper. The original learned codes stay in BroadLink storage."
+          : "Restore the default brightness step count and remove optional commands, presets, and effects. Power on and off stay mapped.",
+        confirmLabel: deleting ? "Delete" : "Reset",
+      });
+      if (!confirmed || !this._hass.user?.is_admin) return;
+      const target = { entry_id: entry.entry_id, revision: entry.revision, device_id: deviceId };
+      if (deleting) {
+        await this._hass.callWS({ type: "broadlink_ir_mapper/delete_device", ...target });
+      } else {
+        const definition = { ...device, brightness_steps: 10, colors: [], effects: [],
+          ir_codes: { power_on: device.ir_codes.power_on, power_off: device.ir_codes.power_off } };
+        const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+        await this._hass.callWS({ type: "broadlink_ir_mapper/save_device", ...target, definition, request_id: requestId });
+      }
+      showToast(this, deleting ? "IR light deleted" : "IR light reset");
+    } catch (error) {
+      this.shadowRoot.prepend(notice(error.message || "Could not update the IR light", "error"));
+    } finally {
+      this._changingDevice = false;
+    }
+  }
+
 }
 
 class IRPanel extends HTMLElement {
@@ -339,23 +423,20 @@ class IRPanel extends HTMLElement {
                 const item = node("section");
                 item.dataset.device = state.entity_id;
                 item.append(card);
-                if (value.user?.is_admin) item.append(button(this._t("edit_commands"), () => this._openEditor(this._hass.states[id].attributes.ir_device_id)));
 				this._grid.append(item);
 			}
-            this._selectDevice(entries.some(({ id }) => id === this._selected) ? this._selected : "");
+            this._selectDevice(entries.some(({ id }) => id === this._selected) ? this._selected : entries[0]?.id);
 		}
 		this._empty.hidden = states.length > 0;
-		this._count.textContent = this._t("local_control", { value1: states.length, value2: states.length === 1 ? "device" : "devices" });
 		for (const card of this._grid.querySelectorAll("ha-plus-ir-card")) card.hass = value;
         for (const control of this._addButtons) control.hidden = !value.user?.is_admin;
         this._mobile.hidden = !entries.length && !value.user?.is_admin;
 	}
     _renderNavigation(entries) {
-      this._navItems.replaceChildren(node("h2", this._t("devices")));
+      this._navItems.replaceChildren();
       this._picker.replaceChildren();
       this._pickerLabel.hidden = this._picker.hidden = !entries.length;
-      const choices = entries.length ? [{ id: "", name: this._t("all_devices") }, ...entries] : [];
-      for (const { id, name } of choices) {
+      for (const { id, name } of entries) {
         const choice = node("button", undefined, "ha-plus-collection-item");
         choice.type = "button";
         choice.dataset.device = id;
@@ -373,35 +454,11 @@ class IRPanel extends HTMLElement {
       for (const choice of this._navItems.querySelectorAll("button")) {
         choice.setAttribute("aria-current", choice.dataset.device === id ? "page" : "false");
       }
-      for (const item of this._grid.children) item.hidden = Boolean(id && item.dataset.device !== id);
+      for (const item of this._grid.children) item.hidden = item.dataset.device !== id;
     }
-    async _openEditor(deviceId) {
-      if (!this._hass.user?.is_admin) return;
-      try {
-        await loadNativeComponents(this);
-        const helpers = await this._hass.callWS({ type: "broadlink_ir_mapper/devices" });
-        const entry = helpers.find(entry => entry.devices.some(device => device.unique_id === deviceId));
-        const device = entry?.devices.find(device => device.unique_id === deviceId);
-        if (deviceId && !device) throw new Error("This light is managed in YAML. Edit its YAML configuration to change commands.");
-        const editor = document.createElement("ha-plus-ir-device-editor");
-        this._editor = editor;
-        this._nav.hidden = this._mobile.hidden = true;
-        this._layout.classList.add("editing");
-        this._main.replaceChildren(editor);
-        await editor.configure(this._hass, helpers, device ? { entry, device } : undefined, () => {
-          this._editor = undefined;
-          if (window.location?.search) window.history.replaceState(null, "", window.location.pathname);
-          this._ids = undefined;
-          this.shadowRoot.replaceChildren();
-          this.build();
-          this.hass = this._hass;
-        });
-      } catch (error) {
-        this._main.prepend(notice(error.message || "Could not open device setup", "error"));
-      }
-    }
+    _openEditor(deviceId) { return openDeviceEditor(this, deviceId); }
 	build() {
-		this.shadowRoot.append(node("style", controlStyles + collectionLayoutStyles + ".ha-plus-collection-layout.editing { display: block; }"));
+		this.shadowRoot.append(node("style", controlStyles + collectionLayoutStyles + panelStyles));
         this._layout = node("div", undefined, "ha-plus-collection-layout");
         this._nav = node("nav", undefined, "ha-plus-collection-nav");
         this._nav.setAttribute("aria-label", this._t("devices"));
@@ -422,18 +479,8 @@ class IRPanel extends HTMLElement {
         const header = panelHeader("HA+ IR Mapper", { hass: this._hass, narrow: this._narrow,
           domain: "broadlink_ir_mapper", iconUrl: "/broadlink_ir_mapper/icon.png",
           onRefresh: () => { this._ids = undefined; this.hass = this._hass; } });
-        this._count = node("p", "", "ha-plus-muted");
-		const main = node("main", undefined, "ha-plus-collection-content");
-        this._main = main;
-		main.append(
-			node("p", this._t("your_remotes_made_simple"), "eyebrow"),
-			node(
-				"p",
-				this._t("power_colors_and_effects_without_reaching_for_the_remote_ir_devices_report_assumed_st"),
-				"intro",
-			),
-		);
-		this._empty = node("section", undefined, "surface empty");
+        const main = node("main", undefined, "ha-plus-collection-content");
+		this._empty = node("section", undefined, "empty");
 		this._empty.append(
 			node("h2", this._t("bring_your_ir_lights_into_ha")),
 			node(
@@ -442,7 +489,7 @@ class IRPanel extends HTMLElement {
 			),
 		);
 		this._grid = node("div", undefined, "grid");
-		main.append(this._count, this._empty, this._grid);
+		main.append(this._empty, this._grid);
 		const body = node("div", undefined, "ha-plus-collection-body");
         body.append(this._mobile, main, appFooter({
           githubUrl: "https://github.com/zvikarp/ha-plus-ir-mapper",

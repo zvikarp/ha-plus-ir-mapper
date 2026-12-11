@@ -147,7 +147,7 @@ test("device navigation filters the existing cards and clears a removed selectio
   delete hass.states["light.second"];
   panel.hass = hass;
   assert.equal(root.querySelector('section[data-device="light.ir"]').hidden, false);
-  assert.equal(root.querySelector(".ha-plus-collection-item[aria-current=page]").textContent, "All devices");
+  assert.equal(root.querySelector(".ha-plus-collection-item[aria-current=page]").textContent, "Desk lamp");
 });
 
 test("unrelated HA updates preserve the current slider element", async () => {
