@@ -1,4 +1,7 @@
 {
+  "devices": "Devices",
+  "all_devices": "All devices",
+  "edit_commands": "Edit commands",
   "command_failed_check_the_broadlink_remote_and_retry": "Command failed. Check the BroadLink remote and retry.",
   "choose_an_ir_light": "Choose an IR light",
   "select_a_ha_ir_entity_in_the_card_editor_or_add_your_first_device": "Select a HA+ IR entity in the card editor, or add your first device.",

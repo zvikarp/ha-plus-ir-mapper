@@ -321,28 +321,60 @@ class IRPanel extends HTMLElement {
               this._openEditor(params.get("device") || undefined);
             }
 		}
-		const states = devices(value),
-			ids = states
-				.map((s) => s.entity_id)
-				.sort()
-				.join(",");
+        const states = devices(value);
+        const entries = states.map(state => ({
+          id: state.entity_id,
+          name: state.attributes.friendly_name || state.entity_id,
+        })).sort((a, b) => a.name.localeCompare(b.name));
+        const ids = JSON.stringify([value.user?.is_admin, value.locale, entries]);
 		if (ids !== this._ids) {
 			this._ids = ids;
 			this._grid.replaceChildren();
-			for (const state of states) {
+            this._renderNavigation(entries);
+            const byId = new Map(states.map(state => [state.entity_id, state]));
+			for (const { id } of entries) {
+                const state = byId.get(id);
 				const card = document.createElement("ha-plus-ir-card");
 				card.setConfig({ entity: state.entity_id });
                 const item = node("section");
+                item.dataset.device = state.entity_id;
                 item.append(card);
-                if (value.user?.is_admin) item.append(button("Edit commands", () => this._openEditor(state.attributes.ir_device_id)));
+                if (value.user?.is_admin) item.append(button(this._t("edit_commands"), () => this._openEditor(this._hass.states[id].attributes.ir_device_id)));
 				this._grid.append(item);
 			}
+            this._selectDevice(entries.some(({ id }) => id === this._selected) ? this._selected : "");
 		}
 		this._empty.hidden = states.length > 0;
 		this._count.textContent = this._t("local_control", { value1: states.length, value2: states.length === 1 ? "device" : "devices" });
 		for (const card of this._grid.querySelectorAll("ha-plus-ir-card")) card.hass = value;
-		this._add.hidden = !value.user?.is_admin;
+        for (const control of this._addButtons) control.hidden = !value.user?.is_admin;
+        this._mobile.hidden = !entries.length && !value.user?.is_admin;
 	}
+    _renderNavigation(entries) {
+      this._navItems.replaceChildren(node("h2", this._t("devices")));
+      this._picker.replaceChildren();
+      this._pickerLabel.hidden = this._picker.hidden = !entries.length;
+      const choices = entries.length ? [{ id: "", name: this._t("all_devices") }, ...entries] : [];
+      for (const { id, name } of choices) {
+        const choice = node("button", undefined, "ha-plus-collection-item");
+        choice.type = "button";
+        choice.dataset.device = id;
+        choice.append(icon("mdi:lightbulb-outline"), node("span", name, "ha-plus-collection-name"));
+        choice.addEventListener("click", () => this._selectDevice(id));
+        this._navItems.append(choice);
+        const option = node("option", name);
+        option.value = id;
+        this._picker.append(option);
+      }
+    }
+    _selectDevice(id) {
+      this._selected = id;
+      for (const option of this._picker.options) option.selected = option.value === id;
+      for (const choice of this._navItems.querySelectorAll("button")) {
+        choice.setAttribute("aria-current", choice.dataset.device === id ? "page" : "false");
+      }
+      for (const item of this._grid.children) item.hidden = Boolean(id && item.dataset.device !== id);
+    }
     async _openEditor(deviceId) {
       if (!this._hass.user?.is_admin) return;
       try {
@@ -353,6 +385,8 @@ class IRPanel extends HTMLElement {
         if (deviceId && !device) throw new Error("This light is managed in YAML. Edit its YAML configuration to change commands.");
         const editor = document.createElement("ha-plus-ir-device-editor");
         this._editor = editor;
+        this._nav.hidden = this._mobile.hidden = true;
+        this._layout.classList.add("editing");
         this._main.replaceChildren(editor);
         await editor.configure(this._hass, helpers, device ? { entry, device } : undefined, () => {
           this._editor = undefined;
@@ -367,14 +401,29 @@ class IRPanel extends HTMLElement {
       }
     }
 	build() {
-		this.shadowRoot.append(node("style", controlStyles + collectionLayoutStyles));
-        const add = collectionCreateButton("Add Device", () => this._openEditor());
-        this._add = add;
+		this.shadowRoot.append(node("style", controlStyles + collectionLayoutStyles + ".ha-plus-collection-layout.editing { display: block; }"));
+        this._layout = node("div", undefined, "ha-plus-collection-layout");
+        this._nav = node("nav", undefined, "ha-plus-collection-nav");
+        this._nav.setAttribute("aria-label", this._t("devices"));
+        this._navItems = node("div", undefined, "ha-plus-collection-items");
+        const actions = node("div", undefined, "ha-plus-collection-create");
+        const add = collectionCreateButton(this._t("add_device"), () => this._openEditor());
+        const addMobile = collectionCreateButton(this._t("add_device"), () => this._openEditor());
+        this._addButtons = [add, addMobile];
+        actions.append(add);
+        this._nav.append(this._navItems, actions);
+        this._mobile = node("div", undefined, "ha-plus-collection-mobile");
+        this._picker = node("select");
+        this._picker.id = "device-navigation";
+        this._pickerLabel = node("label", this._t("devices"));
+        this._pickerLabel.htmlFor = this._picker.id;
+        this._picker.addEventListener("change", () => this._selectDevice(this._picker.value));
+        this._mobile.append(this._pickerLabel, this._picker, addMobile);
         const header = panelHeader("HA+ IR Mapper", { hass: this._hass, narrow: this._narrow,
           domain: "broadlink_ir_mapper", iconUrl: "/broadlink_ir_mapper/icon.png",
           onRefresh: () => { this._ids = undefined; this.hass = this._hass; } });
         this._count = node("p", "", "ha-plus-muted");
-		const main = node("main");
+		const main = node("main", undefined, "ha-plus-collection-content");
         this._main = main;
 		main.append(
 			node("p", this._t("your_remotes_made_simple"), "eyebrow"),
@@ -393,14 +442,15 @@ class IRPanel extends HTMLElement {
 			),
 		);
 		this._grid = node("div", undefined, "grid");
-		main.append(this._count, add, this._empty, this._grid);
-		const body = node("div", undefined, "ha-plus-page-body");
-        body.append(main, appFooter({
+		main.append(this._count, this._empty, this._grid);
+		const body = node("div", undefined, "ha-plus-collection-body");
+        body.append(this._mobile, main, appFooter({
           githubUrl: "https://github.com/zvikarp/ha-plus-ir-mapper",
           documentationUrl: "https://github.com/zvikarp/ha-plus-ir-mapper#readme",
           version: this._panel?.config?.version,
         }));
-        this.shadowRoot.append(header, body);
+        this._layout.append(this._nav, body);
+        this.shadowRoot.append(header, this._layout);
 	}
 }
 class IREditor extends HTMLElement {
